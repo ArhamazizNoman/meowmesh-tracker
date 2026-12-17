@@ -93,16 +93,39 @@ Deno.serve(async (req) => {
     const rawWc = wcRaw.status === "fulfilled" ? wcRaw.value : { orders: [], delivered: [] };
     const cidRows: CidRow[] = sfIds.status === "fulfilled" ? sfIds.value : [];
 
-    // Query Supabase for order IDs that Steadfast has delivered
-    const allOrderIds = rawWc.orders.map((o: any) => o.id).filter(Boolean);
+    // Steadfast delivery statuses: each consignment is fetched from the API at
+    // most once per BDT day (cached in steadfast_status_cache) and reused for
+    // the rest of the day, whatever date range is open.
+    const sfHdrs = { "Api-Key": cfg.sfKey, "Secret-Key": cfg.sfSecret };
+    let sfStatuses: ParcelStatus[] = [];
+    let sfLiveFetched = 0;
+    try {
+      const r = await collectStatuses(sfHdrs, cidRows, sb, todayStr);
+      sfStatuses = r.statuses; sfLiveFetched = r.fetched;
+    } catch (_) { /* leave empty — dashboard still renders */ }
+    const sfStatusByCid = new Map(sfStatuses.map(s => [s.consignment_id, s.delivery_status]));
+    const DELIVERED_SET = new Set(["delivered", "partial_delivered"]);
+
+    // Order IDs Steadfast has delivered — from the imported CSV table AND from
+    // the live/cached status of each order's consignment id (from order meta).
     let sfDeliveredIds = new Set<number>();
+    const allOrderIds = rawWc.orders.map((o: any) => o.id).filter(Boolean);
     if (allOrderIds.length) {
-      const { data: sfRows } = await sb
-        .from("steadfast_consignments")
-        .select("wc_order_id")
-        .in("wc_order_id", allOrderIds)
-        .ilike("delivery_status", "delivered");
-      sfDeliveredIds = new Set((sfRows || []).map((r: any) => Number(r.wc_order_id)));
+      try {
+        const { data: sfRows } = await sb
+          .from("steadfast_consignments")
+          .select("wc_order_id")
+          .in("wc_order_id", allOrderIds)
+          .ilike("delivery_status", "delivered");
+        sfDeliveredIds = new Set((sfRows || []).map((r: any) => Number(r.wc_order_id)));
+      } catch (_) { /* table optional */ }
+    }
+    for (const o of rawWc.orders) {
+      const cid = (o.meta_data || [])
+        .find((m: any) => (m.key === "steadfast_consignment_id" || m.key === "_steadfast_consignment_id") && m.value)?.value;
+      if (cid && DELIVERED_SET.has(sfStatusByCid.get(String(cid).trim()) || "")) {
+        sfDeliveredIds.add(o.id);
+      }
     }
 
     const wc = {
@@ -113,7 +136,7 @@ Deno.serve(async (req) => {
     };
 
     const [sf] = await Promise.allSettled([
-      fetchSteadfast(cfg, cidRows, sb, todayStr),
+      fetchSteadfast(cfg, cidRows, sfStatuses, sfLiveFetched === 0, todayStr),
     ]);
 
     const now    = new Date();
@@ -197,7 +220,11 @@ function processOrders(todayOrders: any[], deliveredOrders: any[], sfDeliveredId
   let newOrders = 0, returningOrders = 0;
 
   for (const o of todayOrders) {
-    const stage = mapStage(o.status);
+    let stage = mapStage(o.status);
+    // Steadfast is the source of truth for delivery: an order Steadfast has
+    // delivered is shown as Delivered even while WooCommerce still marks it
+    // processing (the Woo status is rarely updated after courier delivery).
+    if (stage !== 'Cancelled' && sfDeliveredIds.has(o.id)) stage = 'Delivered';
     const isCancelled = stage === 'Cancelled';
 
     let orderRevenue = 0;
@@ -338,68 +365,68 @@ async function fetchConsignmentIds(wcUrl: string, from: string): Promise<CidRow[
 
 type ParcelStatus = { consignment_id: string; delivery_status: string };
 
-// Collect each consignment's delivery status from Steadfast only ONCE per BDT
-// day. On the first dashboard load of the day we run the live per-parcel loop
-// and save the statuses to steadfast_status_cache (with a sync-date marker in
-// app_settings); for the rest of that day we read the saved statuses and skip
-// the Steadfast status calls. Returns the statuses plus whether they came from
-// a fresh sync. Any cache error falls back to a live fetch so the dashboard
-// keeps working even if the migration hasn't been run.
+// Collect each consignment's delivery status, hitting the Steadfast status API
+// at most ONCE per consignment per BDT day. Statuses already fetched today are
+// read from steadfast_status_cache; only consignments not yet synced today are
+// fetched live and then saved. So the first load of the day does the live work
+// and later loads (any date range) reuse the saved statuses. Returns the
+// combined statuses and how many were fetched live (0 = fully cached). Any
+// cache error falls back to fetching live, so it still works pre-migration.
 async function collectStatuses(
   hdrs: Record<string,string>, cidRows: CidRow[], sb: any, todayStr: string,
-): Promise<{ statuses: ParcelStatus[]; synced: boolean }> {
-  const cids = cidRows.map(r => r.consignment_id);
+): Promise<{ statuses: ParcelStatus[]; fetched: number }> {
+  const cids = [...new Set(cidRows.map(r => r.consignment_id))].filter(Boolean);
+  if (!cids.length) return { statuses: [], fetched: 0 };
 
-  // Is today already synced?
-  let syncedToday = false;
+  // Statuses already synced for these consignments earlier today.
+  const cached = new Map<string, string>();
   try {
-    const { data } = await sb.from("app_settings").select("value").eq("key", "sf_status_sync_date").maybeSingle();
-    syncedToday = data?.value === todayStr;
-  } catch (_) { /* table/marker missing — treat as not synced */ }
+    const { data: rows } = await sb
+      .from("steadfast_status_cache")
+      .select("consignment_id,delivery_status,synced_date")
+      .in("consignment_id", cids);
+    for (const r of (rows || [])) {
+      if (r.synced_date === todayStr && r.delivery_status) {
+        cached.set(r.consignment_id, String(r.delivery_status).toLowerCase());
+      }
+    }
+  } catch (_) { /* table missing — fetch everything live */ }
 
-  // Already synced today → serve saved statuses, no Steadfast status calls.
-  if (syncedToday) {
-    try {
-      const { data: rows } = await sb
-        .from("steadfast_status_cache")
-        .select("consignment_id,delivery_status")
-        .in("consignment_id", cids.length ? cids : ["__none__"]);
-      const statuses: ParcelStatus[] = (rows || [])
-        .filter((r: any) => r.delivery_status)
-        .map((r: any) => ({ consignment_id: r.consignment_id, delivery_status: String(r.delivery_status).toLowerCase() }));
-      return { statuses, synced: false };
-    } catch (_) { /* cache read failed — fall through to a live fetch */ }
-  }
-
-  // First load of the day (or cache unavailable) → fetch live, then save.
-  const statuses: ParcelStatus[] = [];
-  await Promise.all(cidRows.map(async ({ consignment_id: cid }) => {
+  // Fetch live only the consignments not yet synced today.
+  const missing = cids.filter(c => !cached.has(c));
+  const fresh: ParcelStatus[] = [];
+  await Promise.all(missing.map(async cid => {
     try {
       const res = await fetch(`https://portal.packzy.com/api/v1/status_by_cid/${cid}`, { headers: hdrs });
       if (!res.ok) return;
       const d = await res.json();
       const ds = (d?.consignment?.delivery_status || d?.delivery_status || "").toLowerCase();
-      if (ds) statuses.push({ consignment_id: cid, delivery_status: ds });
+      if (ds) fresh.push({ consignment_id: cid, delivery_status: ds });
     } catch(_) { /* ignore per-ID errors */ }
   }));
 
-  // Persist the fresh statuses + mark today as synced (best effort).
-  if (statuses.length) {
+  // Persist the freshly fetched statuses with today's date (best effort).
+  if (fresh.length) {
     try {
       const nowIso = new Date().toISOString();
       await sb.from("steadfast_status_cache").upsert(
-        statuses.map(s => ({ consignment_id: s.consignment_id, delivery_status: s.delivery_status, synced_date: todayStr, updated_at: nowIso })),
+        fresh.map(s => ({ consignment_id: s.consignment_id, delivery_status: s.delivery_status, synced_date: todayStr, updated_at: nowIso })),
         { onConflict: "consignment_id" },
       );
-      await sb.from("app_settings").upsert({ key: "sf_status_sync_date", value: todayStr, updated_at: nowIso });
-    } catch (_) { /* cache write failed — statuses are still returned live */ }
+    } catch (_) { /* cache write failed — statuses are still used this request */ }
   }
-  return { statuses, synced: true };
+
+  const statuses: ParcelStatus[] = [
+    ...[...cached].map(([consignment_id, delivery_status]) => ({ consignment_id, delivery_status })),
+    ...fresh,
+  ];
+  return { statuses, fetched: fresh.length };
 }
 
-async function fetchSteadfast({ sfKey, sfSecret }: Record<string,string>, cidRows: CidRow[], sb: any, todayStr: string) {
-  const hdrs = { "Api-Key": sfKey, "Secret-Key": sfSecret };
-
+async function fetchSteadfast(
+  { sfKey, sfSecret }: Record<string,string>, cidRows: CidRow[],
+  statuses: ParcelStatus[], statusFromCache: boolean, todayStr: string,
+) {
   // Always fetch balance (a single cheap call, kept live)
   const balHdrs = { "Api-Key": sfKey, "Secret-Key": sfSecret };
   const balRes = await fetch("https://portal.packzy.com/api/v1/get_balance", { headers: balHdrs });
@@ -423,9 +450,6 @@ async function fetchSteadfast({ sfKey, sfSecret }: Record<string,string>, cidRow
   // Build a map cid → cod_amount from WooCommerce order data (always current)
   const codMap = new Map<string, number>(cidRows.map(r => [r.consignment_id, r.cod_amount]));
 
-  // Delivery statuses: fresh once per day, cached the rest of the day.
-  const { statuses, synced: statusSynced } = await collectStatuses(hdrs, cidRows, sb, todayStr);
-
   const DELIVERY_CHARGE = 120; // ৳ flat rate per parcel
 
   const delivered = statuses.filter(p => ["delivered","partial_delivered"].includes(p.delivery_status));
@@ -448,7 +472,7 @@ async function fetchSteadfast({ sfKey, sfSecret }: Record<string,string>, cidRow
     balanceAvailable,
     pluginInstalled: true,
     totalParcels: statuses.length,
-    statusFromCache: !statusSynced, // true = served from today's saved cache (no live Steadfast status calls)
+    statusFromCache, // true = every status served from today's cache (no live Steadfast calls this request)
     statusSyncDate: todayStr,
   };
 }
